@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tranquil Seas — 3D Ship Simulator</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; height: 100%; background: #000; }
+  canvas { display: block; }
+  #ui {
+    position: fixed; top: 18px; left: 18px; z-index: 10;
+    font-family: 'Segoe UI', system-ui, sans-serif; color: rgba(255,255,255,.85);
+    user-select: none; pointer-events: none;
+  }
+  #ui h1 { font-size: 15px; font-weight: 500; letter-spacing: 3px; margin: 0 0 4px; text-transform: uppercase; opacity: .9; }
+  #ui p  { font-size: 12px; margin: 0; opacity: .55; line-height: 1.6; }
+  #clock {
+    position: fixed; top: 18px; right: 22px; z-index: 10;
+    font-family: 'Segoe UI', system-ui, sans-serif; font-size: 13px;
+    color: rgba(255,255,255,.7); letter-spacing: 2px; text-align: right;
+    user-select: none; pointer-events: none; text-shadow: 0 1px 8px rgba(0,0,0,.5);
+  }
+  #clock .phase { font-size: 11px; opacity: .6; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>Tranquil Seas</h1>
+  <p>drag to look around &nbsp;·&nbsp; scroll to zoom<br>click the sea to make a wave</p>
+</div>
+<div id="clock"><div id="time">--:--</div><div class="phase" id="phase">—</div></div>
+
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+               "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, innerWidth/innerHeight, 0.1, 6000);
+camera.position.set(38, 14, 46);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 3, 0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.04;
+controls.minDistance = 12;
+controls.maxDistance = 300;
+controls.maxPolarAngle = Math.PI * 0.495;
+
+// ---------- day / night ----------
+const DAY_LENGTH = 100;                 // seconds for a full day/night cycle
+let simTime = DAY_LENGTH * 0.18;        // start in the morning
+
+// sun elevation: +1 noon, -1 midnight. Always crosses the horizon => sun on horizon at dawn/dusk.
+function sunDir(t) {
+  const a = (t / DAY_LENGTH) * Math.PI * 2 - Math.PI / 2;
+  return new THREE.Vector3(Math.cos(a) * 0.25, Math.sin(a), Math.cos(a)).normalize();
+}
+
+// ---------- sky dome ----------
+const skyUniforms = {
+  uSun:  { value: new THREE.Vector3(0, 1, 0) },
+  uDay:  { value: 1.0 },
+};
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(3000, 32, 24),
+  new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    uniforms: skyUniforms,
+    vertexShader: `
+      varying vec3 vDir;
+      void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+    fragmentShader: `
+      varying vec3 vDir;
+      uniform vec3 uSun; uniform float uDay;
+      void main(){
+        float h = clamp(vDir.y, -0.1, 1.0);
+        // palettes
+        vec3 dayZenith   = vec3(0.18, 0.42, 0.75);
+        vec3 dayHorizon  = vec3(0.78, 0.87, 0.94);
+        vec3 duskZenith  = vec3(0.10, 0.10, 0.30);
+        vec3 duskHorizon = vec3(0.98, 0.45, 0.22);
+        vec3 nightZenith = vec3(0.012, 0.02, 0.06);
+        vec3 nightHorizon= vec3(0.05, 0.08, 0.16);
+
+        float sunset = smoothstep(0.35, 0.0, abs(uSun.y));          // near horizon
+        float night  = smoothstep(0.02, -0.25, uSun.y);
+        vec3 zen = mix(dayZenith, duskZenith, sunset);
+        zen = mix(zen, nightZenith, night);
+        vec3 hor = mix(dayHorizon, duskHorizon, sunset);
+        hor = mix(hor, nightHorizon, night);
+
+        vec3 col = mix(hor, zen, pow(max(h,0.0), 0.55));
+        // sun glow around the horizon sun
+        float d = max(dot(normalize(vDir), uSun), 0.0);
+        col += vec3(1.0, 0.55, 0.25) * pow(d, 6.0)  * sunset * 0.55;
+        col += vec3(1.0, 0.9, 0.7)  * pow(d, 60.0) * (1.0-night) * 0.6;
+        // sun disc (always sits on the horizon line as it rises/sets)
+        float disc = smoothstep(0.9993, 0.9997, d);
+        col += vec3(1.4, 1.05, 0.75) * disc * (1.0 - night) * 2.2;
+        gl_FragColor = vec4(col, 1.0);
+      }`
+  })
+);
+scene.add(sky);
+
+// ---------- stars ----------
+const starGeo = new THREE.BufferGeometry();
+{
+  const n = 1600, pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const v = new THREE.Vector3().randomDirection();
+    v.y = Math.abs(v.y);
+    v.multiplyScalar(2800);
+    pos.set([v.x, v.y, v.z], i * 3);
+  }
+  starGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+}
+const starMat = new THREE.PointsMaterial({ color: 0xffffff, size: 2.2, sizeAttenuation: false, transparent: true, opacity: 0, fog: false });
+scene.add(new THREE.Points(starGeo, starMat));
+
+// ---------- lights ----------
+const sunLight = new THREE.DirectionalLight(0xffffff, 2.0);
+scene.add(sunLight);
+const ambient = new THREE.AmbientLight(0x8899bb, 0.5);
+scene.add(ambient);
+const moonLight = new THREE.DirectionalLight(0x8899ff, 0.0);
+scene.add(moonLight);
+
+scene.fog = new THREE.FogExp2(0x88aacc, 0.0016);
+
+// ---------- ocean ----------
+const MAX_RIPPLES = 12;
+const ripples = []; // {x, z, t0}
+const rippleVecs = Array.from({ length: MAX_RIPPLES }, () => new THREE.Vector4(0, 0, -1e9, 0));
+
+const waterUniforms = {
+  uTime: { value: 0 },
+  uSun:  { value: new THREE.Vector3(0, 1, 0) },
+  uDay:  { value: 1.0 },
+  uRipples: { value: rippleVecs },
+};
+
+const waterMat = new THREE.ShaderMaterial({
+  uniforms: waterUniforms,
+  vertexShader: `
+    uniform float uTime;
+    uniform vec4 uRipples[${MAX_RIPPLES}];
+    varying vec3 vWorld;
+    varying float vCrest;
+
+    // gerstner-ish directional waves
+    vec3 waves(vec2 p, float t){
+      vec3 d = vec3(0.0);
+      vec2 dirs[5];
+      dirs[0]=normalize(vec2( 1.0, 0.35));
+      dirs[1]=normalize(vec2(-0.6, 1.0));
+      dirs[2]=normalize(vec2( 0.9,-0.7));
+      dirs[3]=normalize(vec2(-1.0,-0.25));
+      dirs[4]=normalize(vec2( 0.2, 1.0));
+      float amp[5]; float len[5]; float spd[5];
+      amp[0]=0.55; len[0]=28.0; spd[0]=1.0;
+      amp[1]=0.38; len[1]=17.0; spd[1]=1.25;
+      amp[2]=0.22; len[2]=9.0;  spd[2]=1.6;
+      amp[3]=0.14; len[3]=5.0;  spd[3]=2.1;
+      amp[4]=0.08; len[4]=2.6;  spd[4]=2.8;
+      for(int i=0;i<5;i++){
+        float k = 6.28318/len[i];
+        float f = k*(dot(dirs[i],p) - spd[i]*t*2.2);
+        d.y += amp[i]*sin(f);
+        float horiz = amp[i]*cos(f)*k*0.6;
+        d.xz += dirs[i]*horiz;
+      }
+      return d;
+    }
+
+    // click ripples: expanding circular waves that fade out
+    vec3 rippleDisp(vec2 p, float t){
+      vec3 d = vec3(0.0);
+      for(int i=0;i<${MAX_RIPPLES};i++){
+        vec4 r = uRipples[i];
+        float age = t - r.z;
+        if(r.w > 0.5 && age > 0.0 && age < 6.0){
+          float dist = distance(p, r.xy);
+          float front = age * 9.0;                 // expansion speed
+          float x = dist - front;
+          float envelope = exp(-x*x*0.08)          // only near the wavefront
+                         * exp(-age*0.55)          // fade over time
+                         * exp(-dist*0.035)
+                         * r.w;
+          d.y += sin(x*1.4 - age*2.0) * 1.4 * envelope;
+        }
+      }
+      return d;
+    }
+
+    vec3 ocean(vec2 p, float t){
+      return waves(p, t) + rippleDisp(p, t);
+    }
+
+    void main(){
+      vec3 pos = position;
+      vec4 wp = modelMatrix * vec4(pos, 1.0);
+      vec3 d = ocean(wp.xz, uTime);
+      wp.xyz += d;
+      vCrest = clamp(d.y * 0.9 + 0.2, 0.0, 1.0);
+      vWorld = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }`,
+  fragmentShader: `
+    uniform vec3 uSun; uniform float uDay; uniform float uTime;
+    varying vec3 vWorld; varying float vCrest;
+
+    void main(){
+      // normal from screen-space derivatives of world position
+      vec3 dx = dFdx(vWorld), dy = dFdy(vWorld);
+      vec3 n = normalize(cross(dy, dx));
+      if(n.y < 0.0) n = -n;
+
+      vec3 V = normalize(cameraPosition - vWorld);
+      vec3 L = normalize(uSun);
+      float day = uDay;
+
+      // base water colour: deep teal by day, near-black blue by night
+      vec3 deepDay  = vec3(0.02, 0.16, 0.24);
+      vec3 shalDay  = vec3(0.05, 0.42, 0.48);
+      vec3 deepNight= vec3(0.004, 0.015, 0.04);
+      vec3 shalNight= vec3(0.01, 0.05, 0.09);
+      vec3 deep = mix(deepNight, deepDay, day);
+      vec3 shal = mix(shalNight, shalDay, day);
+
+      float fres = pow(1.0 - max(dot(n, V), 0.0), 3.0);
+      vec3 skyRefl = mix(vec3(0.06,0.09,0.18), vec3(0.55,0.72,0.88), day);
+      vec3 col = mix(deep, shal, vCrest*0.6);
+      col = mix(col, skyRefl, fres*0.75);
+
+      // sun glitter path on the water
+      vec3 R = reflect(-V, n);
+      float spec = pow(max(dot(R, L), 0.0), 220.0);
+      col += vec3(1.2, 0.9, 0.6) * spec * 3.0 * day;
+      float glitter = pow(max(dot(R, L), 0.0), 40.0) * 0.35 * day;
+      col += vec3(1.0, 0.75, 0.5) * glitter;
+
+      // foam on crests
+      float foam = smoothstep(0.72, 0.95, vCrest);
+      col = mix(col, mix(vec3(0.5,0.65,0.7), vec3(0.9,0.95,1.0), day), foam*0.5);
+
+      // distance fog blend
+      float dist = length(cameraPosition - vWorld);
+      float fogF = 1.0 - exp(-dist*dist*0.0000028);
+      vec3 fogCol = mix(vec3(0.04,0.06,0.12), vec3(0.72,0.82,0.9), day);
+      col = mix(col, fogCol, fogF);
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+
+const waterGeo = new THREE.PlaneGeometry(2400, 2400, 340, 340);
+waterGeo.rotateX(-Math.PI / 2);
+const water = new THREE.Mesh(waterGeo, waterMat);
+scene.add(water);
+
+// ---------- ship ----------
+function buildShip() {
+  const ship = new THREE.Group();
+  const wood = new THREE.MeshStandardMaterial({ color: 0x6b4a2f, roughness: 0.8 });
+  const woodDark = new THREE.MeshStandardMaterial({ color: 0x4a3220, roughness: 0.85 });
+  const sailMat = new THREE.MeshStandardMaterial({ color: 0xf2e8d8, roughness: 0.9, side: THREE.DoubleSide });
+
+  // hull from a lathe-ish extrusion: simpler — tapered boxes
+  const hull = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 1.1, 14, 8, 1, false), wood);
+  hull.rotation.z = Math.PI / 2;
+  hull.scale.set(1, 1, 0.55);
+  hull.position.y = 0.6;
+  ship.add(hull);
+
+  const bow = new THREE.Mesh(new THREE.ConeGeometry(1.4, 4, 8), wood);
+  bow.rotation.z = -Math.PI / 2;
+  bow.scale.z = 0.55;
+  bow.position.set(8.5, 0.6, 0);
+  ship.add(bow);
+
+  const stern = new THREE.Mesh(new THREE.ConeGeometry(1.6, 3, 8), woodDark);
+  stern.rotation.z = Math.PI / 2;
+  stern.scale.z = 0.6;
+  stern.position.set(-7.8, 0.7, 0);
+  ship.add(stern);
+
+  const deck = new THREE.Mesh(new THREE.BoxGeometry(13, 0.3, 3.0), woodDark);
+  deck.position.y = 1.5;
+  ship.add(deck);
+
+  const cabin = new THREE.Mesh(new THREE.BoxGeometry(3.4, 1.8, 2.2), wood);
+  cabin.position.set(-3.5, 2.5, 0);
+  ship.add(cabin);
+
+  // mast + sail
+  const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.18, 11, 8), woodDark);
+  mast.position.set(1.5, 6.5, 0);
+  ship.add(mast);
+
+  const sailGeo = new THREE.PlaneGeometry(5.5, 7, 12, 12);
+  // billow the sail a little
+  const sp = sailGeo.attributes.position;
+  for (let i = 0; i < sp.count; i++) {
+    const x = sp.getX(i), y = sp.getY(i);
+    sp.setZ(i, Math.cos((x / 5.5) * Math.PI) * Math.cos((y / 7) * Math.PI * 0.5) * 1.1);
+  }
+  sailGeo.computeVertexNormals();
+  const sail = new THREE.Mesh(sailGeo, sailMat);
+  sail.position.set(1.5 - 2.9, 6.8, 0);
+  sail.rotation.y = Math.PI / 2;
+  ship.add(sail);
+
+  // small flag
+  const flag = new THREE.Mesh(new THREE.PlaneGeometry(1.4, 0.8), new THREE.MeshStandardMaterial({ color: 0xc0392b, side: THREE.DoubleSide }));
+  flag.position.set(1.5, 12.2, 0);
+  ship.add(flag);
+
+  // lantern at night
+  const lantern = new THREE.PointLight(0xffb066, 0, 30, 2);
+  lantern.position.set(-3.5, 3.8, 0);
+  ship.add(lantern);
+
+  ship.userData.lantern = lantern;
+  return ship;
+}
+const ship = buildShip();
+scene.add(ship);
+
+// ---------- wave sampling (mirror of the GLSL waves) for buoyancy ----------
+function oceanHeight(x, z, t) {
+  let y = 0;
+  const params = [
+    [0.55, 28.0, 1.0, 1.0, 0.35], [0.38, 17.0, 1.25, -0.6, 1.0],
+    [0.22, 9.0, 1.6, 0.9, -0.7], [0.14, 5.0, 2.1, -1.0, -0.25], [0.08, 2.6, 2.8, 0.2, 1.0],
+  ];
+  for (const [amp, len, spd, dx, dz] of params) {
+    const n = Math.hypot(dx, dz);
+    const k = 6.28318 / len;
+    const f = k * ((dx / n) * x + (dz / n) * z - spd * t * 2.2);
+    y += amp * Math.sin(f);
+  }
+  // ripples
+  for (const r of ripples) {
+    const age = t - r.t0;
+    if (age > 0 && age < 6) {
+      const dist = Math.hypot(x - r.x, z - r.z);
+      const front = age * 9.0;
+      const xx = dist - front;
+      const env = Math.exp(-xx * xx * 0.08) * Math.exp(-age * 0.55) * Math.exp(-dist * 0.035) * r.w;
+      y += Math.sin(xx * 1.4 - age * 2.0) * 1.4 * env;
+    }
+  }
+  return y;
+}
+
+// ---------- click → ripple ----------
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+let downPos = null;
+
+renderer.domElement.addEventListener('pointerdown', e => { downPos = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!downPos) return;
+  const moved = Math.hypot(e.clientX - downPos[0], e.clientY - downPos[1]);
+  downPos = null;
+  if (moved > 6) return; // it was a drag, not a click
+
+  pointer.x = (e.clientX / innerWidth) * 2 - 1;
+  pointer.y = -(e.clientY / innerHeight) * 2 + 1;
+  raycaster.setFromCamera(pointer, camera);
+  const hit = raycaster.intersectObject(water)[0];
+  if (hit) {
+    if (ripples.length >= MAX_RIPPLES) ripples.shift();
+    ripples.push({ x: hit.point.x, z: hit.point.z, t0: simTime, w: 1.0 });
+    // sync uniforms
+    rippleVecs.forEach((v, i) => {
+      const r = ripples[i];
+      if (r) v.set(r.x, r.z, r.t0, r.w); else v.set(0, 0, -1e9, 0);
+    });
+  }
+});
+
+// ---------- resize ----------
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- animate ----------
+const clock = new THREE.Clock();
+const timeEl = document.getElementById('time');
+const phaseEl = document.getElementById('phase');
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  simTime += dt;
+
+  const sun = sunDir(simTime);
+  const day = THREE.MathUtils.smoothstep(sun.y, -0.12, 0.25); // 0 night → 1 day
+
+  skyUniforms.uSun.value.copy(sun);
+  skyUniforms.uDay.value = day;
+  waterUniforms.uSun.value.copy(sun);
+  waterUniforms.uDay.value = day;
+  waterUniforms.uTime.value = simTime;
+
+  sunLight.position.copy(sun).multiplyScalar(500);
+  sunLight.intensity = 2.2 * day;
+  sunLight.color.setHSL(0.09, 0.7, 0.5 + 0.4 * day);
+  moonLight.position.set(-sun.x, Math.max(0.2, -sun.y), -sun.z).multiplyScalar(500);
+  moonLight.intensity = (1 - day) * 0.35;
+  ambient.intensity = 0.12 + 0.4 * day;
+  ambient.color.setHSL(0.6, 0.4, 0.35 + 0.35 * day);
+  starMat.opacity = (1 - day) * 0.9;
+  scene.fog.color.setRGB(
+    THREE.MathUtils.lerp(0.04, 0.72, day),
+    THREE.MathUtils.lerp(0.06, 0.82, day),
+    THREE.MathUtils.lerp(0.12, 0.90, day)
+  );
+
+  // ship buoyancy: sample height & slope around the ship
+  const sx = ship.position.x, sz = ship.position.z;
+  const h  = oceanHeight(sx, sz, simTime);
+  const hX = oceanHeight(sx + 6, sz, simTime) - oceanHeight(sx - 6, sz, simTime);
+  const hZ = oceanHeight(sx, sz + 6, simTime) - oceanHeight(sx, sz - 6, simTime);
+  ship.position.y = h * 0.8 + 0.15;
+  ship.rotation.z = Math.atan2(hX, 12) * 0.9;
+  ship.rotation.x = -Math.atan2(hZ, 12) * 0.9;
+  ship.rotation.y += dt * 0.02; // very slow drift of heading
+  ship.userData.lantern.intensity = (1 - day) * 2.2;
+
+  // slow drift of the whole scene focus: keep ship near origin, move camera target with it
+  controls.update();
+
+  // clock UI
+  const dayFrac = (simTime / DAY_LENGTH) % 1;                 // 0 = sunrise-ish
+  const hours = (dayFrac * 24 + 6) % 24;
+  const hh = String(Math.floor(hours)).padStart(2, '0');
+  const mm = String(Math.floor((hours % 1) * 60)).padStart(2, '0');
+  timeEl.textContent = `${hh}:${mm}`;
+  phaseEl.textContent = day > 0.75 ? 'day' : day < 0.2 ? 'night' : (sun.y > 0 ? 'dawn' : 'dusk');
+
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>

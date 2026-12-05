@@ -33,6 +33,8 @@ Most tests were done with **Deepseek V4 Flash 0731**.
 <br/>
 <div><b>Qwen3.6-35B-A3B — 35B total · 3B active</b><br/><div style="background:#e5e7eb;border-radius:999px;height:14px;width:100%;max-width:500px;"><div style="background:#3b82f6;border-radius:999px;height:14px;width:4.7%;min-width:8px;"></div></div><sub>MoE</sub></div>
 <br/>
+<div><b>Qwen4-35B-A3B — 35B total · 3B active</b><br/><div style="background:#e5e7eb;border-radius:999px;height:14px;width:100%;max-width:500px;"><div style="background:#3b82f6;border-radius:999px;height:14px;width:4.7%;min-width:8px;"></div></div><sub>MoE</sub></div>
+<br/>
 <div><b>Qwen3.8-27B — 27B total · dense</b><br/><div style="background:#e5e7eb;border-radius:999px;height:14px;width:100%;max-width:500px;"><div style="background:#3b82f6;border-radius:999px;height:14px;width:3.6%;min-width:8px;"></div></div><sub>dense</sub></div>
 <br/>
 <div><b>Inkling-2-Mini — 26.4B total · 3.4B active</b><br/><div style="background:#e5e7eb;border-radius:999px;height:14px;width:100%;max-width:500px;"><div style="background:#3b82f6;border-radius:999px;height:14px;width:3.5%;min-width:8px;"></div></div><sub>MoE · looped · 5.4B weight activations/token</sub></div>
@@ -47,6 +49,7 @@ Most tests were done with **Deepseek V4 Flash 0731**.
 | DeepSeek V4 Flash 0731 | 284 (304 with DSpark) | 13 | MoE |
 | Hy4 flash | 220 (incl. 64B Engram) | 12 | MoE |
 | Qwen3.6-35B-A3B | 35 | 3 | MoE |
+| Qwen4-35B-A3B | 35 | 3 | MoE |
 | Qwen3.8-27B | 27 | 27 | dense |
 | Inkling-2-Mini | 26.4 | 3.4 (5.4 w/ looping) | MoE · looped |
 | Muse Spark 1.3 | undisclosed | undisclosed | proprietary, closed |
@@ -69,6 +72,9 @@ Most tests were done with **Deepseek V4 Flash 0731**.
 | [Inkling-2-Mini — Pi](./ship-Inkling-2-Mini-pi/) | Horizon | Import maps + Three.js, shader sky + click ripples |
 | [Inkling-2-Mini — Pi (new)](./ship-Inkling-2-Mini-pi-new/) | Horizon — a quiet sea | CDN Three.js, CPU-displaced ocean + click waves, 100s day/night |
 | [Inkling-2-Mini — OpenCode (new)](./ship-ink2-opencode-new/) | Horizon — a quiet sail | Import maps + vendored Three.js, shader ocean + click ripples, WASD sailing |
+| [Qwen4 35B-A3B — High](./ship-qwen4-35b-a3b-high/) | Serene Seas | Import maps + CDN Three.js, Gerstner shader ocean + wave-matched ship physics, click ripples, procedural surf audio |
+| [Qwen4 35B-A3B — Medium](./ship-qwen4-35b-a3b-medium/) | Serene Seas | Single-file Three.js via CDN, shader ocean + click waves, speed readout, 120s day/night |
+| [Qwen4 35B-A3B — Low](./ship-qwen4-35b-a3b-low/) | Tranquil Seas | Single-file import maps + CDN Three.js with OrbitControls, starfield + click ripples, 100s day/night |
 
 ## Takeaways
 

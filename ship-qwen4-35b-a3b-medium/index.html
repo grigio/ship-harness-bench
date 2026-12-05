@@ -1,0 +1,616 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>🌊 Serene Seas — 3D Ship Simulator</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; font-family: 'Segoe UI', system-ui, sans-serif; }
+  #scene { position: fixed; inset: 0; cursor: grab; }
+  #scene.dragging { cursor: grabbing; }
+
+  .ui { position: fixed; z-index: 10; pointer-events: none; color: #fff; text-shadow: 0 2px 12px rgba(0,0,0,.5); }
+  #title {
+    top: 26px; left: 50%; transform: translateX(-50%);
+    text-align: center; animation: fadeDown 2.4s ease both;
+  }
+  #title h1 { font-size: 30px; font-weight: 300; letter-spacing: 10px; text-transform: uppercase; opacity: .92; }
+  #title p  { font-size: 12px; letter-spacing: 4px; opacity: .65; margin-top: 6px; text-transform: uppercase; }
+  @keyframes fadeDown { from { opacity: 0; transform: translateX(-50%) translateY(-18px); } to { opacity: 1; transform: translateX(-50%) translateY(0); } }
+
+  #hint {
+    bottom: 26px; left: 50%; transform: translateX(-50%);
+    font-size: 13px; letter-spacing: 2px; opacity: 0;
+    background: rgba(10, 20, 35, .35); backdrop-filter: blur(8px);
+    padding: 10px 22px; border-radius: 30px; border: 1px solid rgba(255,255,255,.15);
+    animation: fadeIn 2s ease 1.5s both;
+  }
+  @keyframes fadeIn { to { opacity: .85; } }
+
+  #clock {
+    top: 24px; right: 28px; text-align: right;
+    background: rgba(10, 20, 35, .35); backdrop-filter: blur(8px);
+    padding: 12px 18px; border-radius: 14px; border: 1px solid rgba(255,255,255,.15);
+    animation: fadeIn 2s ease 1s both;
+  }
+  #clock .time { font-size: 26px; font-weight: 200; letter-spacing: 3px; }
+  #clock .phase { font-size: 11px; letter-spacing: 3px; opacity: .7; text-transform: uppercase; margin-top: 2px; }
+
+  #speed {
+    top: 24px; left: 28px;
+    background: rgba(10, 20, 35, .35); backdrop-filter: blur(8px);
+    padding: 12px 18px; border-radius: 14px; border: 1px solid rgba(255,255,255,.15);
+    animation: fadeIn 2s ease 1s both; font-size: 12px; letter-spacing: 2px;
+  }
+  #speed .val { font-size: 24px; font-weight: 200; letter-spacing: 2px; }
+  #speed .unit { opacity: .6; font-size: 11px; }
+
+  .vignette { position: fixed; inset: 0; pointer-events: none; z-index: 5;
+    background: radial-gradient(ellipse at center, transparent 55%, rgba(0,0,10,.35) 100%); }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div class="vignette"></div>
+<div class="ui" id="title"><h1>Serene Seas</h1><p>a peaceful voyage</p></div>
+<div class="ui" id="hint">🖱️ drag to look around &nbsp;·&nbsp; click the sea to make waves &nbsp;·&nbsp; scroll to zoom</div>
+<div class="ui" id="clock"><div class="time" id="clockTime">06:00</div><div class="phase" id="clockPhase">sunrise</div></div>
+<div class="ui" id="speed"><span class="val" id="speedVal">4.2</span> <span class="unit">kn</span><br><span class="unit">cruising speed</span></div>
+
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+// ============ RENDERER / SCENE ============
+const canvas = document.getElementById('scene');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 4000);
+camera.position.set(220 + Math.sin(Math.PI * 0.15) * 18, 9, Math.cos(Math.PI * 0.15) * 18 + 6);
+
+// ============ DAY/NIGHT CYCLE STATE ============
+const DAY_LENGTH = 120;              // seconds for a full day
+let dayTime = 0.30;                  // start mid-morning, golden light
+// sun angle: 0 = horizon east, PI/2 = noon, PI = horizon west
+
+const sunDir = new THREE.Vector3();
+function updateSun() {
+  const a = dayTime * Math.PI * 2 - Math.PI / 2; // -PI/2 at t=0 (midnight-ish)
+  sunDir.set(Math.cos(a) * 0.4 + 0.9 * Math.sin(a), Math.sin(a), Math.cos(a)).normalize();
+}
+
+// ============ SKY DOME ============
+const skyUniforms = {
+  uSunDir:     { value: new THREE.Vector3(0, 1, 0) },
+  uDayAmount:  { value: 1.0 },
+};
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  uniforms: skyUniforms,
+  vertexShader: /* glsl */`
+    varying vec3 vDir;
+    void main() {
+      vDir = normalize(position);
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform vec3 uSunDir;
+    uniform float uDayAmount;
+    varying vec3 vDir;
+
+    vec3 mix3(vec3 a, vec3 b, vec3 c, float t) { return t < 0.5 ? mix(a, b, t * 2.0) : mix(b, c, (t - 0.5) * 2.0); }
+
+    void main() {
+      float h = clamp(vDir.y, -0.05, 1.0);
+      float day   = smoothstep(0.0, 0.35, uDayAmount);
+      float dusk  = 1.0 - abs(uDayAmount - 0.5) * 2.0;      // peaks at sunrise/sunset
+      dusk = pow(clamp(dusk, 0.0, 1.0), 2.0);
+      float night = 1.0 - smoothstep(0.0, 0.4, uDayAmount);
+
+      vec3 dayZen   = vec3(0.20, 0.47, 0.76);
+      vec3 dayHor   = vec3(0.70, 0.85, 0.95);
+      vec3 duskZen  = vec3(0.25, 0.22, 0.45);
+      vec3 duskHor  = vec3(0.98, 0.52, 0.30);
+      vec3 nightZen = vec3(0.012, 0.02, 0.06);
+      vec3 nightHor = vec3(0.05, 0.07, 0.14);
+
+      vec3 zen = mix3(nightZen, dayZen, duskZen, day);
+      vec3 hor = mix3(nightHor, dayHor, duskHor, day);
+
+      // dusk horizon glow follows the sun's azimuth
+      vec3 sd = normalize(uSunDir);
+      float az = pow(max(dot(normalize(vec3(vDir.x, 0.0, vDir.z)),
+                             normalize(vec3(sd.x, 0.0, sd.z))), 0.0), 3.0);
+      hor += dusk * az * vec3(0.9, 0.35, 0.1) * 0.7;
+
+      vec3 col = mix(hor, zen, pow(max(h, 0.0), 0.55));
+
+      // sun disc + halo
+      float sunDot = dot(normalize(vDir), normalize(uSunDir));
+      float disc = smoothstep(0.9993, 0.9997, sunDot);
+      float halo = pow(max(sunDot, 0.0), 350.0) * 0.6 + pow(max(sunDot, 0.0), 40.0) * 0.25;
+      vec3 sunCol = mix(vec3(1.0, 0.45, 0.15), vec3(1.0, 0.95, 0.8), day);
+      col += disc * sunCol * 3.0 + halo * sunCol * (1.0 - night * 0.85);
+
+      // moon (opposite the sun)
+      float moonDot = dot(normalize(vDir), -normalize(uSunDir));
+      float moonDisc = smoothstep(0.9995, 0.99985, moonDot);
+      float moonHalo = pow(max(moonDot, 0.0), 250.0) * 0.25;
+      col += night * (moonDisc * vec3(0.9, 0.92, 1.0) * 1.6 + moonHalo * vec3(0.5, 0.6, 0.8));
+
+      gl_FragColor = vec4(col, 1.0);
+    }`
+});
+const skyDome = new THREE.Mesh(new THREE.SphereGeometry(1800, 32, 20), skyMat);
+scene.add(skyDome);
+
+// ============ STARS ============
+const starGeo = new THREE.BufferGeometry();
+{ 
+  const N = 1600, pos = new Float32Array(N * 3), phase = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const t = Math.random() * Math.PI * 2, p = Math.acos(Math.random() * 0.95);
+    pos[i*3]   = Math.sin(p) * Math.cos(t) * 1600;
+    pos[i*3+1] = Math.cos(p) * 1600 + 40;
+    pos[i*3+2] = Math.sin(p) * Math.sin(t) * 1600;
+    phase[i] = Math.random() * 6.28;
+  }
+  starGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  starGeo.setAttribute('aPhase', new THREE.BufferAttribute(phase, 1));
+}
+const starMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false,
+  uniforms: { uTime: { value: 0 }, uNight: { value: 0 } },
+  vertexShader: /* glsl */`
+    attribute float aPhase;
+    uniform float uTime;
+    varying float vTw;
+    void main() {
+      vTw = 0.6 + 0.4 * sin(uTime * 1.7 + aPhase);
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      gl_PointSize = 1.5 + 2.2 * fract(aPhase * 7.31);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform float uNight;
+    varying float vTw;
+    void main() {
+      vec2 uv = gl_PointCoord - 0.5;
+      float a = smoothstep(0.5, 0.0, length(uv));
+      gl_FragColor = vec4(vec3(0.9, 0.93, 1.0), a * vTw * uNight);
+    }`
+});
+const stars = new THREE.Points(starGeo, starMat);
+scene.add(stars);
+
+// ============ LIGHTS ============
+const sunLight = new THREE.DirectionalLight(0xffffff, 2.2);
+scene.add(sunLight);
+const hemi = new THREE.HemisphereLight(0x9db8d2, 0x1a2f45, 0.7);
+scene.add(hemi);
+const fog = new THREE.FogExp2(0x9fc4dd, 0.0011);
+scene.fog = fog;
+// ============ OCEAN ============
+// Shared wave function (GLSL + JS twin below) — 4 Gerstner waves
+const WAVES = [
+  { dir: new THREE.Vector2( 1.0,  0.3), steep: 0.16, wl: 60.0 },
+  { dir: new THREE.Vector2(-0.6,  0.9), steep: 0.14, wl: 34.0 },
+  { dir: new THREE.Vector2( 0.4, -1.0), steep: 0.12, wl: 18.0 },
+  { dir: new THREE.Vector2(-1.0, -0.4), steep: 0.10, wl: 9.0  },
+];
+const MAX_RIPPLES = 12;
+
+const rippleData = [];   // { x, z, t0 }  world-space click points
+for (let i = 0; i < MAX_RIPPLES; i++) rippleData.push(new THREE.Vector4(0, 0, -1e9, 0));
+
+const oceanUniforms = {
+  uTime:      { value: 0 },
+  uSunDir:    skyUniforms.uSunDir,
+  uDayAmount: skyUniforms.uDayAmount,
+  uRipples:   { value: rippleData },
+  uCamPos:    { value: new THREE.Vector3() },
+  uDirs:      { value: WAVES.map(w => w.dir.clone().normalize()) },
+  uSteeps:    { value: WAVES.map(w => w.steep) },
+  uWls:       { value: WAVES.map(w => w.wl) },
+};
+
+const oceanMat = new THREE.ShaderMaterial({
+  uniforms: oceanUniforms,
+  vertexShader: /* glsl */`
+    uniform float uTime;
+    uniform vec4 uRipples[${MAX_RIPPLES}];
+    varying vec3 vWorldPos;
+    varying vec3 vNormal;
+    varying float vCrest;
+
+    // wave parameters as uniform arrays (GLSL ES 1.0 compatible)
+    uniform vec2 uDirs[4];
+    uniform float uSteeps[4];
+    uniform float uWls[4];
+
+    float rippleHeight(vec2 p, out vec2 grad) {
+      float h = 0.0; grad = vec2(0.0);
+      for (int i = 0; i < ${MAX_RIPPLES}; i++) {
+        vec4 r = uRipples[i];
+        float age = uTime - r.z;
+        if (age <= 0.0 || age > 8.0) continue;
+        vec2 d = p - r.xy;
+        float dist = length(d);
+        float speed = 14.0;
+        float x = dist - age * speed;               // distance from wavefront
+        float envelope = exp(-x * x * 0.02) * exp(-age * 0.45) * r.w;
+        float k = 0.9, w = 9.0;                    // wavenumber, temporal freq
+        float phase = k * dist - w * age;
+        h += envelope * sin(phase) * 1.6;
+        // rough gradient of the envelope * sine
+        float dhdx = envelope * (k * cos(phase) - 2.0 * x * 0.02 * sin(phase)) * 1.6;
+        grad += dhdx * normalize(d + vec2(1e-4));
+      }
+      return h;
+    }
+
+    void main() {
+      vec3 wp = (modelMatrix * vec4(position, 1.0)).xyz;
+      vec2 p = wp.xz;
+
+      vec3 disp = vec3(0.0);
+      vec3 tangent = vec3(1.0, 0.0, 0.0);
+      vec3 binormal = vec3(0.0, 0.0, 1.0);
+
+      for (int i = 0; i < 4; i++) {
+        vec2 d = normalize(uDirs[i]);
+        float steep = uSteeps[i];
+        float k = 6.28318 / uWls[i];
+        float c = sqrt(9.8 / k);
+        float f = k * dot(d, p) - c * k * uTime * 0.55;
+        float a = steep / k;
+        disp.xz += d * (a * cos(f));
+        disp.y  += a * sin(f);
+        tangent += vec3(-d.x * d.x * steep * sin(f), d.x * steep * cos(f), -d.x * d.y * steep * sin(f));
+        binormal += vec3(-d.x * d.y * steep * sin(f), d.y * steep * cos(f), -d.y * d.y * steep * sin(f));
+      }
+
+      vec2 rgrad;
+      disp.y += rippleHeight(p, rgrad);
+
+      vNormal = normalize(cross(binormal, tangent));
+      vNormal = normalize(vNormal + vec3(-rgrad.x, 0.0, -rgrad.y));
+
+      wp += disp;
+      vCrest = clamp(wp.y * 0.35 + 0.4, 0.0, 1.0);
+      vWorldPos = wp;
+      gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform vec3 uSunDir;
+    uniform float uDayAmount;
+    uniform vec3 uCamPos;
+    varying vec3 vWorldPos;
+    varying vec3 vNormal;
+    varying float vCrest;
+
+    void main() {
+      vec3 N = normalize(vNormal);
+      vec3 V = normalize(uCamPos - vWorldPos);
+      vec3 L = normalize(uSunDir);
+      float day = smoothstep(-0.05, 0.3, uDayAmount);
+
+      vec3 deepDay = vec3(0.02, 0.16, 0.28);
+      vec3 shalDay = vec3(0.10, 0.45, 0.55);
+      vec3 deepNight = vec3(0.005, 0.02, 0.05);
+      vec3 shalNight = vec3(0.02, 0.08, 0.14);
+      vec3 deep = mix(deepNight, deepDay, day);
+      vec3 shal = mix(shalNight, shalDay, day);
+
+      float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+      vec3 skyReflect = mix(vec3(0.05,0.07,0.14), vec3(0.55,0.72,0.9), day);
+      vec3 col = mix(deep, shal, vCrest * 0.6);
+      col = mix(col, skyReflect, fresnel * 0.55);
+
+      // sun glitter path
+      vec3 H = normalize(L + V);
+      float spec = pow(max(dot(N, H), 0.0), 220.0);
+      vec3 sunCol = mix(vec3(1.0, 0.5, 0.2), vec3(1.0, 0.95, 0.85), day);
+      col += spec * sunCol * (0.6 + day);
+
+      // foam on crests
+      float foam = smoothstep(0.75, 1.0, vCrest) * 0.35;
+      col = mix(col, vec3(0.9, 0.96, 1.0) * (0.25 + 0.75 * day), foam);
+
+      // horizon haze
+      float dist = length(uCamPos - vWorldPos);
+      float haze = 1.0 - exp(-dist * 0.0016);
+      vec3 fogCol = mix(vec3(0.04,0.06,0.12), vec3(0.68,0.8,0.9), day);
+      col = mix(col, fogCol, haze * 0.85);
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+
+const OCEAN_SIZE = 1200, OCEAN_SEGS = 220;
+const oceanGeo = new THREE.PlaneGeometry(OCEAN_SIZE, OCEAN_SIZE, OCEAN_SEGS, OCEAN_SEGS);
+oceanGeo.rotateX(-Math.PI / 2);
+const ocean = new THREE.Mesh(oceanGeo, oceanMat);
+ocean.frustumCulled = false;
+scene.add(ocean);
+
+// JS twin of the Gerstner waves (for buoying the ship)
+function seaHeightAt(x, z, t) {
+  let y = 0;
+  for (const w of WAVES) {
+    const d = w.dir.clone().normalize();
+    const k = (Math.PI * 2) / w.wl;
+    const c = Math.sqrt(9.8 / k);
+    const f = k * (d.x * x + d.y * z) - c * k * t * 0.55;
+    const a = w.steep / k;
+    y += a * Math.sin(f);
+  }
+  return y;
+}
+// ============ THE SHIP ============
+function buildShip() {
+  const ship = new THREE.Group();
+  const wood  = new THREE.MeshStandardMaterial({ color: 0x6b4226, roughness: 0.8 });
+  const darkW = new THREE.MeshStandardMaterial({ color: 0x4a2d18, roughness: 0.85 });
+  const cream = new THREE.MeshStandardMaterial({ color: 0xf2e8d5, roughness: 0.6 });
+  const red   = new THREE.MeshStandardMaterial({ color: 0x8c2f2f, roughness: 0.7 });
+  const brass = new THREE.MeshStandardMaterial({ color: 0xc9a227, roughness: 0.35, metalness: 0.7 });
+
+  // hull — tapered box via lathe-ish scaling of a box
+  const hullGeo = new THREE.BoxGeometry(3.2, 1.4, 9, 1, 1, 8);
+  const pos = hullGeo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const z = pos.getZ(i), y = pos.getY(i);
+    const taper = 1.0 - Math.pow(Math.abs(z) / 4.5, 2.5) * 0.75;   // pointy bow & stern
+    pos.setX(i, pos.getX(i) * taper);
+    if (y < 0) pos.setX(i, pos.getX(i) * 0.6);                      // narrow keel
+  }
+  hullGeo.computeVertexNormals();
+  const hull = new THREE.Mesh(hullGeo, wood);
+  hull.position.y = 0.35;
+  ship.add(hull);
+
+  // red waterline stripe
+  const stripe = new THREE.Mesh(new THREE.BoxGeometry(3.25, 0.18, 8.2), red);
+  stripe.position.y = -0.15;
+  ship.add(stripe);
+
+  // deck
+  const deck = new THREE.Mesh(new THREE.BoxGeometry(2.9, 0.12, 8.4), cream);
+  deck.position.y = 1.02;
+  ship.add(deck);
+
+  // cabin
+  const cabin = new THREE.Mesh(new THREE.BoxGeometry(2.2, 1.3, 3.0), cream);
+  cabin.position.set(0, 1.75, 1.2);
+  ship.add(cabin);
+  const cabinRoof = new THREE.Mesh(new THREE.BoxGeometry(2.5, 0.14, 3.3), red);
+  cabinRoof.position.set(0, 2.45, 1.2);
+  ship.add(cabinRoof);
+
+  // windows
+  const winMat = new THREE.MeshStandardMaterial({ color: 0x18324a, roughness: 0.2, metalness: 0.4, emissive: 0x0a1a2a, emissiveIntensity: 0.4 });
+  for (const s of [-1, 1]) for (let i = 0; i < 3; i++) {
+    const w = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.4, 0.55), winMat);
+    w.position.set(s * 1.12, 1.95, 0.3 + i * 0.95);
+    ship.add(w);
+  }
+
+  // mast + sail
+  const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.1, 5.2, 8), darkW);
+  mast.position.set(0, 3.4, -1.6);
+  ship.add(mast);
+  const yard = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 2.6, 6), darkW);
+  yard.rotation.z = Math.PI / 2;
+  yard.position.set(0, 5.4, -1.6);
+  ship.add(yard);
+  const sailGeo = new THREE.PlaneGeometry(2.3, 2.9, 8, 8);
+  { const p = sailGeo.attributes.position;
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i), y = p.getY(i);
+      p.setZ(i, Math.cos(x / 2.3 * Math.PI) * 0.45 * (1 - Math.abs(y) / 2.0)); // billow
+    }
+    sailGeo.computeVertexNormals();
+  }
+  const sail = new THREE.Mesh(sailGeo, new THREE.MeshStandardMaterial({ color: 0xf5f0e0, roughness: 0.9, side: THREE.DoubleSide }));
+  sail.position.set(0, 3.9, -1.5);
+  ship.add(sail);
+
+  // flag
+  const flag = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.5), new THREE.MeshStandardMaterial({ color: 0xd8b13a, side: THREE.DoubleSide }));
+  flag.position.set(0.45, 5.9, -1.6);
+  ship.add(flag);
+
+  // bowsprit + rail posts
+  const bow = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.08, 2.2, 6), darkW);
+  bow.rotation.x = Math.PI / 2.25;
+  bow.position.set(0, 1.5, -4.8);
+  ship.add(bow);
+  for (const s of [-1, 1]) for (let i = 0; i < 5; i++) {
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.5, 5), darkW);
+    post.position.set(s * 1.35, 1.25, -3.2 + i * 1.6);
+    ship.add(post);
+  }
+
+  // lantern at the stern (glows at night)
+  const lanternGlass = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 10),
+    new THREE.MeshStandardMaterial({ color: 0xffcc66, emissive: 0xffaa33, emissiveIntensity: 0 }));
+  lanternGlass.position.set(0, 2.0, 4.2);
+  ship.add(lanternGlass);
+  const lanternLight = new THREE.PointLight(0xffaa44, 0, 18, 2);
+  lanternLight.position.copy(lanternGlass.position);
+  ship.add(lanternLight);
+
+  ship.userData.lantern = { glass: lanternGlass, light: lanternLight };
+  return ship;
+}
+const ship = buildShip();
+scene.add(ship);
+
+// ============ SPLASH PARTICLES (click feedback) ============
+const splashGeo = new THREE.BufferGeometry();
+const SPLASH_N = 60;
+const splashPos = new Float32Array(SPLASH_N * 3);
+const splashVel = [];
+let splashLife = -10;
+const splashMat = new THREE.PointsMaterial({ color: 0xcfe8f5, size: 0.35, transparent: true, opacity: 0 });
+splashGeo.setAttribute('position', new THREE.BufferAttribute(splashPos, 3));
+const splash = new THREE.Points(splashGeo, splashMat);
+splash.frustumCulled = false;
+scene.add(splash);
+
+function triggerSplash(x, y, z) {
+  splashLife = clock01;
+  for (let i = 0; i < SPLASH_N; i++) {
+    splashPos[i*3] = x; splashPos[i*3+1] = y; splashPos[i*3+2] = z;
+    const a = Math.random() * Math.PI * 2, r = Math.random() * 2.2;
+    splashVel[i] = new THREE.Vector3(Math.cos(a) * r, 3.5 + Math.random() * 4, Math.sin(a) * r);
+  }
+  splashGeo.attributes.position.needsUpdate = true;
+}
+
+// ============ CAMERA CONTROLS ============
+let camYaw = Math.PI * 0.15, camPitch = 0.30, camDist = 20;
+let dragging = false, lastX = 0, lastY = 0, downX = 0, downY = 0, moved = 0;
+
+canvas.addEventListener('pointerdown', e => {
+  dragging = true; moved = 0;
+  lastX = downX = e.clientX; lastY = downY = e.clientY;
+  canvas.classList.add('dragging');
+});
+addEventListener('pointermove', e => {
+  if (!dragging) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  moved += Math.abs(dx) + Math.abs(dy);
+  camYaw   -= dx * 0.005;
+  camPitch  = Math.min(1.2, Math.max(0.05, camPitch + dy * 0.004));
+  lastX = e.clientX; lastY = e.clientY;
+});
+addEventListener('pointerup', () => { dragging = false; canvas.classList.remove('dragging'); });
+addEventListener('wheel', e => { camDist = Math.min(90, Math.max(10, camDist + e.deltaY * 0.03)); }, { passive: true });
+
+// ============ CLICK → WAVE RIPPLE ============
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+const seaPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+let rippleSlot = 0;
+
+addEventListener('click', e => {
+  if (moved > 6) return;  // it was a drag, not a click
+  ndc.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const hit = new THREE.Vector3();
+  if (raycaster.ray.intersectPlane(seaPlane, hit)) {
+    // store ripple in world space
+    rippleData[rippleSlot].set(hit.x, hit.z, clock01, 1.0);
+    rippleSlot = (rippleSlot + 1) % MAX_RIPPLES;
+    triggerSplash(hit.x, seaHeightAt(hit.x, hit.z, clock01), hit.z);
+  }
+});
+
+// ============ CLOCK UI ============
+const clockTimeEl = document.getElementById('clockTime');
+const clockPhaseEl = document.getElementById('clockPhase');
+function updateClockUI() {
+  const hours = (dayTime * 24 + 1) % 24;   // synced so sun peaks ≈ 13:00, sunrise ≈ 07:00
+  const h = Math.floor(hours), m = Math.floor((hours - h) * 60);
+  clockTimeEl.textContent = `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}`;
+  const s = sunDir.y;
+  clockPhaseEl.textContent = s > 0.35 ? 'day' : s > 0.05 ? 'golden hour' : s > -0.12 ? 'sunset' : 'night';
+}
+
+// ============ ANIMATION LOOP ============
+const clock = new THREE.Clock();
+let clock01 = 0;
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  clock01 += dt;
+
+  // advance time of day
+  dayTime = (dayTime + dt / DAY_LENGTH) % 1;
+  updateSun();
+
+  const dayAmt = THREE.MathUtils.smoothstep(sunDir.y, -0.18, 0.35); // 0 night → 1 day
+  skyUniforms.uSunDir.value.copy(sunDir);
+  skyUniforms.uDayAmount.value = dayAmt;
+  starMat.uniforms.uNight.value = 1 - dayAmt;
+  starMat.uniforms.uTime.value = clock01;
+  oceanUniforms.uTime.value = clock01;
+  oceanUniforms.uCamPos.value.copy(camera.position);
+
+  // lights follow the sun
+  sunLight.position.copy(sunDir).multiplyScalar(600);
+  sunLight.intensity = Math.max(sunDir.y, 0) * 2.4;
+  sunLight.color.setHSL(0.09, 0.7, 0.5 + dayAmt * 0.45);
+  hemi.intensity = 0.15 + dayAmt * 0.6;
+  fog.color.setHex(0x0a0f1c).lerp(new THREE.Color(0x9fc4dd), dayAmt);
+
+  // ship sails in a huge lazy circle, bobbing on the waves
+  const R = 220, shipA = clock01 * 0.008;
+  const sx = Math.cos(shipA) * R, sz = Math.sin(shipA) * R;
+  const hHere = seaHeightAt(sx, sz, clock01);
+  const hFore = seaHeightAt(sx + Math.cos(shipA + 1.6) * 4, sz + Math.sin(shipA + 1.6) * 4, clock01);
+  const hAft  = seaHeightAt(sx - Math.cos(shipA + 1.6) * 4, sz - Math.sin(shipA + 1.6) * 4, clock01);
+  const hSide = seaHeightAt(sx - Math.sin(shipA) * 3, sz + Math.cos(shipA) * 3, clock01);
+  ship.position.set(sx, hHere * 0.85, sz);
+  ship.rotation.set(0, 0, 0);
+  ship.rotateY(-shipA - Math.PI / 2);                       // heading along the circle
+  const pitch = Math.atan2(hAft - hFore, 8);
+  const roll  = Math.atan2(hHere - hSide, 3) * 0.8;
+  ship.rotateX(pitch * 0.7);
+  ship.rotateZ(roll * 0.5 + Math.sin(clock01 * 0.9) * 0.02);
+
+  // lantern glows at night
+  const lantern = ship.userData.lantern;
+  lantern.glass.material.emissiveIntensity = (1 - dayAmt) * 2.2;
+  lantern.light.intensity = (1 - dayAmt) * 3.5;
+
+  // ocean follows the ship so we never reach the edge of the mesh
+  ocean.position.set(sx, 0, sz);
+  skyDome.position.copy(camera.position);
+
+  // splash particles
+  const sl = clock01 - splashLife;
+  if (sl < 1.2) {
+    splashMat.opacity = Math.max(0, 1 - sl / 1.2) * 0.9;
+    for (let i = 0; i < SPLASH_N; i++) {
+      splashVel[i].y -= 9.8 * dt;
+      splashPos[i*3]   += splashVel[i].x * dt;
+      splashPos[i*3+1] += splashVel[i].y * dt;
+      splashPos[i*3+2] += splashVel[i].z * dt;
+    }
+    splashGeo.attributes.position.needsUpdate = true;
+  } else splashMat.opacity = 0;
+
+  // camera orbits the ship
+  const cx = sx + Math.sin(camYaw) * Math.cos(camPitch) * camDist;
+  const cz = sz + Math.cos(camYaw) * Math.cos(camPitch) * camDist;
+  const cy = hHere + 2.5 + Math.sin(camPitch) * camDist;
+  camera.position.lerp(new THREE.Vector3(cx, cy, cz), dragging ? 0.2 : 0.045);
+  camera.lookAt(sx, hHere + 2, sz);
+
+  updateClockUI();
+  renderer.render(scene, camera);
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+updateSun();
+animate();
+</script>
+</body>
+</html>
